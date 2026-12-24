@@ -118,6 +118,9 @@ class RedditSession:
         self.idle.set()
 
 
+HISTORY_CONCURRENCY = 4
+
+
 class RedditSessions:
     """Keep authentication and in-flight requests attached to their client generation."""
 
@@ -127,6 +130,7 @@ class RedditSessions:
         self._current = RedditSession(client_factory())
         self._sessions = {self._current}
         self._lock = asyncio.Lock()
+        self._history_slots = asyncio.Semaphore(HISTORY_CONCURRENCY)
         self._next_recovery = 0.0
         self._closed = False
 
@@ -225,6 +229,36 @@ class RedditSessions:
                 self._next_recovery = self._clock() + SESSION_RECOVERY_COOLDOWN
                 if candidate is not None and candidate is not self._current:
                     await self._close_session(candidate)
+
+    async def history_listing(self, request, ids):
+        # Continuum stores IDs locally. Reddit accepts individual by_id lookups
+        # for this anonymous client but rejects both forms of batch lookup.
+        async def lookup(post_id):
+            path = f"/by_id/{post_id}.json"
+            scope = dict(request.scope, path=path, raw_path=path.encode(), query_string=b"raw_json=1")
+            async with self._history_slots:
+                return await self.request(Request(scope, receive=empty_body))
+
+        children = []
+        # Only start another group after checking the previous responses, so an
+        # upstream outage or rate limit cannot fan out across the entire page.
+        for start in range(0, len(ids), HISTORY_CONCURRENCY):
+            group = ids[start:start + HISTORY_CONCURRENCY]
+            results = await asyncio.gather(*(lookup(post_id) for post_id in group), return_exceptions=True)
+            for post_id, result in zip(group, results):
+                if isinstance(result, BaseException):
+                    raise result
+                if result.status_code in (404, 410):
+                    continue
+                if result.status_code != 200:
+                    return result
+                for child in result.json()["data"]["children"]:
+                    if child.get("kind") == "t3" and child["data"]["name"] == post_id:
+                        children.append(child)
+                        break
+        return httpx.Response(200, json={"kind": "Listing", "data": {
+            "children": children, "after": None, "before": None, "dist": len(children),
+        }}, headers={"cache-control": "private, no-store"})
 
     async def request(self, request):
         async with self.borrow() as session:
@@ -490,10 +524,32 @@ def api_json_response(content: Any, request: Request, status_code: int = 200,
     return response
 
 
+async def empty_body():
+    return {"type": "http.request", "body": b"", "more_body": False}
+
+
+def history_ids(request):
+    if request.method != "GET" or request.url.path != "/api/info.json":
+        return None
+    query = request.query_params
+    if set(query) != {"raw_json", "id"} or query.getlist("raw_json") != ["1"] or len(query.getlist("id")) != 1:
+        return None
+    if not query["id"]:
+        return []
+    ids = query["id"].split(",")
+    if len(ids) > 25 or not all(re.fullmatch(r"t3_[a-z0-9]{1,16}", item) for item in ids):
+        return None
+    return list(dict.fromkeys(ids))
+
+
 @app.api_route("/{path:path}", methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
 async def proxy(path: str, request: Request):
     try:
-        upstream = await app.state.reddit.request(request)
+        ids = history_ids(request)
+        if ids is None:
+            upstream = await app.state.reddit.request(request)
+        else:
+            upstream = await app.state.reddit.history_listing(request, ids)
         response_headers = {
             key: upstream.headers[key]
             for key in ("cache-control", "x-ratelimit-remaining", "x-ratelimit-reset",

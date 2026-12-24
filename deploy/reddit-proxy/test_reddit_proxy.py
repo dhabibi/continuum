@@ -202,6 +202,38 @@ class SessionRecoveryTests(unittest.IsolatedAsyncioTestCase):
     def feed_calls(self):
         return [(generation, req) for generation, req in self.calls if req.url != proxy.TOKEN_URL]
 
+    async def test_local_list_preserves_order_and_rewrites_media(self):
+        def listing(generation, req):
+            name = req.url.path.split("/")[-1].removesuffix(".json")
+            self.assertEqual(req.url.query, b"raw_json=1")
+            if name == "t3_gone":
+                return httpx.Response(404)
+            child = {"kind": "t3", "data": {"name": name, "url": "https://i.redd.it/test.jpg"}}
+            return httpx.Response(200, json={"data": {"children": [child]}})
+
+        self.handler = listing
+        response = await self.api.get("/api/info.json?raw_json=1&id=t3_b%2Ct3_gone%2Ct3_a%2Ct3_b")
+        children = response.json()["data"]["children"]
+        self.assertEqual([child["data"]["name"] for child in children], ["t3_b", "t3_a"])
+        self.assertEqual(children[0]["data"]["url"], proxy.PUBLIC_BASE + "/media/i.redd.it/test.jpg")
+        self.assertEqual(len(self.feed_calls()), 3)
+
+    async def test_history_stops_on_rate_limit(self):
+        self.handler = lambda gen, req: httpx.Response(429, headers={"retry-after": "30"})
+        ids = ",".join(f"t3_{i}" for i in range(25))
+        response = await self.api.get("/api/info.json?raw_json=1&id=" + ids)
+        self.assertEqual(response.status_code, 429)
+        self.assertEqual(response.headers["retry-after"], "30")
+        self.assertEqual(len(self.feed_calls()), proxy.HISTORY_CONCURRENCY)
+
+    async def test_history_empty_and_unrelated_queries(self):
+        empty = await self.api.get("/api/info.json?raw_json=1&id=")
+        self.assertEqual(empty.json()["data"]["children"], [])
+        self.assertFalse(self.calls)
+        for query in (b"raw_json=1&id=t1_comment", b"id=t3_a", b"raw_json=1&id=t3_a&url=x",
+                      b"raw_json=1&id=t3_../x", b"raw_json=1&id=" + b"t3_a," * 25 + b"t3_b"):
+            self.assertIsNone(proxy.history_ids(request("/api/info.json", query=query)))
+
     async def test_block_refresh_reset_and_retry_preserve_request_and_auth_pairing(self):
         response = await self.api.get("/r/one+two/hot.json?after=t3_page&limit=2")
         self.assertEqual(response.status_code, 200)
