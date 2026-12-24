@@ -1,13 +1,21 @@
 # Current state
 
 November 18, 2026. Continuum Proxy v17 is published at the private APK endpoint.
-APK source and release main: fc734a7f74226ef111ec6ecd595ecd977e43b522.
+APK source: fc734a7f74226ef111ec6ecd595ecd977e43b522.
 Signed CI run: https://github.com/dhabibi/continuum/actions/runs/44257394274.
 Package org.cygnusx1.continuum.proxy, version 8.3.1.8-vps.17-debug, versionCode 246.
 Signing certificate SHA-256: c0e2f382bef12fdc2d9ad06e20b80e4d596c79b584ee8fbb70fd5e4bf79787b7.
 Private links and hashes: ../outputs/continuum/INSTALL-v17.txt and SHA256SUMS-v17.txt.
 Both architectures passed signature, ZIP, server-side SHA-256 and HTTPS range checks.
 The signed ARM64 APK installed over signed v16 on Android 16 and retained an app-private file.
+
+## Local lists
+
+December 24, 2026. Live proxy and main at 2098ebea3. Reddit returned 403 for
+anonymous batch info lookups. The proxy serves the existing app request using
+ordered individual by_id listings with four concurrent requests across callers.
+All 29 proxy tests passed. Private HTTPS returned 0, 2 and 25 public posts in
+requested order and a valid image byte range. Phone-specific lists remain unverified.
 
 ## Viewer verification
 
