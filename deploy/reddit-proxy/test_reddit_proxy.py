@@ -218,6 +218,58 @@ class SessionRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(children[0]["data"]["url"], proxy.PUBLIC_BASE + "/media/i.redd.it/test.jpg")
         self.assertEqual(len(self.feed_calls()), 3)
 
+    @staticmethod
+    def post_listing(*names):
+        return httpx.Response(200, json={"kind": "Listing", "data": {"children": [
+            {"kind": "t3", "data": {"name": name, "url": "https://i.redd.it/photo.jpg"}}
+            for name in names
+        ]}})
+
+    async def test_feed_and_overlapping_local_lists_share_post_data(self):
+        def handler(gen, req):
+            if req.url.path == "/r/aww/hot.json":
+                return self.post_listing("t3_a", "t3_b")
+            return self.post_listing(req.url.path.split("/")[-1].removesuffix(".json"))
+
+        self.handler = handler
+        await self.api.get("/r/aww/hot.json?raw_json=1")
+        names = [f"t3_{i}" for i in range(23)] + ["t3_b", "t3_a"]
+        url = "/api/info.json?raw_json=1&id=" + ",".join(names)
+        for response in await asyncio.gather(*(self.api.get(url) for _ in range(6))):
+            children = response.json()["data"]["children"]
+            self.assertEqual([child["data"]["name"] for child in children], names)
+            self.assertEqual(children[-1]["data"]["url"], proxy.PUBLIC_BASE + "/media/i.redd.it/photo.jpg")
+        self.assertEqual(len(self.feed_calls()), 24)
+        self.now += proxy.PostCache.TTL
+        await self.api.get("/api/info.json?raw_json=1&id=t3_a")
+        self.assertEqual(len(self.feed_calls()), 25)
+
+    async def test_partial_page_reuses_successes_and_waits_for_quota(self):
+        def handler(gen, req):
+            if req.url.path.endswith("t3_b.json") and self.now < 1040:
+                return httpx.Response(429, headers={"x-ratelimit-reset": "40"})
+            return self.post_listing(req.url.path.split("/")[-1].removesuffix(".json"))
+
+        self.handler = handler
+        url = "/api/info.json?raw_json=1&id=t3_a,t3_b,t3_c"
+        self.assertEqual((await self.api.get(url)).status_code, 429)
+        self.assertEqual((await self.api.get(url)).headers["retry-after"], "40")
+        self.assertEqual((await self.api.get("/api/info.json?raw_json=1&id=t3_a")).status_code, 200)
+        self.assertEqual(len(self.feed_calls()), 3)
+        self.now += 40
+        response = await self.api.get(url)
+        self.assertEqual(len(response.json()["data"]["children"]), 3)
+        self.assertEqual(len(self.feed_calls()), 4)
+
+    def test_post_cache_evicts_by_bytes_and_keeps_most_recent(self):
+        cache = self.manager.posts
+        cache.MAX_BYTES = 100
+        for name in ("t3_a", "t3_b", "t3_a", "t3_c"):
+            cache.remember({"kind": "t3", "data": {"name": name}})
+        self.assertIsNone(cache.get("t3_b"))
+        self.assertIsNotNone(cache.get("t3_a"))
+        self.assertLessEqual(cache.size, cache.MAX_BYTES)
+
     async def test_history_stops_on_rate_limit(self):
         self.handler = lambda gen, req: httpx.Response(429, headers={"retry-after": "30"})
         ids = ",".join(f"t3_{i}" for i in range(25))

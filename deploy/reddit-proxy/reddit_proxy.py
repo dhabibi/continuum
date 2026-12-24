@@ -3,11 +3,14 @@
 import asyncio
 import base64
 import gzip
+import json
+import math
 import logging
 import os
 import re
 import time
 import uuid
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
@@ -121,6 +124,54 @@ class RedditSession:
 HISTORY_CONCURRENCY = 4
 
 
+class PostCache:
+    """Short-lived anonymous listing data only. Never persist list membership or order."""
+
+    MAX_BYTES = 24 * 1024 * 1024
+    TTL = 3600
+
+    def __init__(self, clock):
+        self.clock = clock
+        self.entries = OrderedDict()
+        self.size = 0
+
+    def remember_listing(self, payload):
+        if not isinstance(payload, dict) or payload.get("kind") != "Listing":
+            return
+        data = payload.get("data")
+        if isinstance(data, dict) and isinstance(data.get("children"), list):
+            for child in data["children"]:
+                self.remember(child)
+
+    def remember(self, child):
+        if not isinstance(child, dict) or child.get("kind") != "t3":
+            return
+        data = child.get("data")
+        if not isinstance(data, dict) or not isinstance(data.get("name"), str):
+            return
+        name = data["name"]
+        encoded = json.dumps(child, ensure_ascii=False, separators=(",", ":")).encode()
+        if name in self.entries:
+            self.size -= len(self.entries.pop(name)[1])
+        if len(encoded) > self.MAX_BYTES:
+            return
+        self.entries[name] = (self.clock() + self.TTL, encoded)
+        self.size += len(encoded)
+        while self.size > self.MAX_BYTES:
+            self.size -= len(self.entries.popitem(last=False)[1][1])
+
+    def get(self, name):
+        entry = self.entries.get(name)
+        if entry is None:
+            return None
+        expiry, encoded = entry
+        if self.clock() >= expiry:
+            self.size -= len(self.entries.pop(name)[1])
+            return None
+        self.entries.move_to_end(name)
+        return json.loads(encoded)
+
+
 class RedditSessions:
     """Keep authentication and in-flight requests attached to their client generation."""
 
@@ -130,7 +181,9 @@ class RedditSessions:
         self._current = RedditSession(client_factory())
         self._sessions = {self._current}
         self._lock = asyncio.Lock()
-        self._history_slots = asyncio.Semaphore(HISTORY_CONCURRENCY)
+        self.posts = PostCache(clock)
+        self._history_lock = asyncio.Lock()
+        self._history_retry_at = 0.0
         self._next_recovery = 0.0
         self._closed = False
 
@@ -231,34 +284,64 @@ class RedditSessions:
                     await self._close_session(candidate)
 
     async def history_listing(self, request, ids):
-        # Continuum stores IDs locally. Reddit accepts individual by_id lookups
-        # for this anonymous client but rejects both forms of batch lookup.
-        async def lookup(post_id):
-            path = f"/by_id/{post_id}.json"
-            scope = dict(request.scope, path=path, raw_path=path.encode(), query_string=b"raw_json=1")
-            async with self._history_slots:
-                return await self.request(Request(scope, receive=empty_body))
-
-        children = []
-        # Only start another group after checking the previous responses, so an
-        # upstream outage or rate limit cannot fan out across the entire page.
-        for start in range(0, len(ids), HISTORY_CONCURRENCY):
-            group = ids[start:start + HISTORY_CONCURRENCY]
-            results = await asyncio.gather(*(lookup(post_id) for post_id in group), return_exceptions=True)
-            for post_id, result in zip(group, results):
-                if isinstance(result, BaseException):
-                    raise result
-                if result.status_code in (404, 410):
-                    continue
-                if result.status_code != 200:
-                    return result
-                for child in result.json()["data"]["children"]:
-                    if child.get("kind") == "t3" and child["data"]["name"] == post_id:
-                        children.append(child)
-                        break
+        # Recheck after acquiring the lock so overlapping refreshes share work.
+        # Ordinary listings never wait for a history page.
+        found = {name: self.posts.get(name) for name in ids}
+        if None in found.values():
+            async with self._history_lock:
+                error = await self._fill_history(request, found)
+                if error is not None:
+                    return error
+        children = [found[name] for name in ids if found[name] is not None]
         return httpx.Response(200, json={"kind": "Listing", "data": {
             "children": children, "after": None, "before": None, "dist": len(children),
         }}, headers={"cache-control": "private, no-store"})
+
+    async def _fill_history(self, request, found):
+        for name, child in found.items():
+            if child is None:
+                found[name] = self.posts.get(name)
+        missing = [name for name in found if found[name] is None]
+        for start in range(0, len(missing), HISTORY_CONCURRENCY):
+            delay = self._history_retry_at - self._clock()
+            if delay > 0:
+                return httpx.Response(429, headers={"retry-after": str(math.ceil(delay))})
+            group = missing[start:start + HISTORY_CONCURRENCY]
+            results = await asyncio.gather(
+                *(self._lookup_post(request, name) for name in group), return_exceptions=True
+            )
+            # A failed page can be retried without spending quota on successful siblings.
+            for name, result in zip(group, results):
+                if isinstance(result, dict):
+                    found[name] = result
+                    self.posts.remember(result)
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+                if result is not None and not isinstance(result, dict):
+                    return result
+
+    async def _lookup_post(self, request, name):
+        path = f"/by_id/{name}.json"
+        scope = dict(request.scope, path=path, raw_path=path.encode(), query_string=b"raw_json=1")
+        response = await self.request(Request(scope, receive=empty_body))
+        if response.status_code in (404, 410):
+            return None
+        if response.status_code != 200:
+            if response.status_code == 429:
+                self.note_rate_limit(response)
+            return response
+        return next((child for child in response.json()["data"]["children"]
+                     if child.get("kind") == "t3" and child["data"]["name"] == name), None)
+
+    def note_rate_limit(self, response):
+        delays = [1]
+        for key in ("retry-after", "x-ratelimit-reset"):
+            try:
+                delays.append(int(response.headers.get(key, "")))
+            except ValueError:
+                pass
+        self._history_retry_at = max(self._history_retry_at, self._clock() + max(delays))
 
     async def request(self, request):
         async with self.borrow() as session:
@@ -548,6 +631,8 @@ async def proxy(path: str, request: Request):
         ids = history_ids(request)
         if ids is None:
             upstream = await app.state.reddit.request(request)
+            if upstream.status_code == 429:
+                app.state.reddit.note_rate_limit(upstream)
         else:
             upstream = await app.state.reddit.history_listing(request, ids)
         response_headers = {
@@ -558,7 +643,11 @@ async def proxy(path: str, request: Request):
         }
         content_type = upstream.headers.get("content-type", "")
         if "json" in content_type.lower() and request.method != "HEAD":
-            return api_json_response(rewrite_json(upstream.json()), request,
+            payload = upstream.json()
+            if (ids is None and request.method == "GET" and upstream.status_code == 200
+                    and request.query_params.get("raw_json") == "1"):
+                app.state.reddit.posts.remember_listing(payload)
+            return api_json_response(rewrite_json(payload), request,
                                      status_code=upstream.status_code, headers=response_headers)
         if content_type:
             response_headers["content-type"] = content_type
