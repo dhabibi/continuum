@@ -11,11 +11,15 @@ The signed ARM64 APK installed over signed v16 on Android 16 and retained an app
 
 ## Local lists
 
-December 24, 2026. Live proxy and main at 2098ebea3. Reddit returned 403 for
-anonymous batch info lookups. The proxy serves the existing app request using
-ordered individual by_id listings with four concurrent requests across callers.
-All 29 proxy tests passed. Private HTTPS returned 0, 2 and 25 public posts in
-requested order and a valid image byte range. Phone-specific lists remain unverified.
+December 24, 2026. Live proxy and main at f944be362. Anonymous batch lookups
+returned 403. Fetching each post afresh then exhausted the 100-request quota
+(HTTP 429). The proxy now reuses anonymous feed and lookup posts for up to
+one hour in memory (24 MiB encoded bytes), shares concurrent work and observes
+the quota reset. Uncached posts still need individual requests.
+All 32 proxy tests passed. With public data and temporary Room lists, the app's
+HistoryPostPagingSource loaded 25+3 in order for Saved, Upvoted, Downvoted,
+Hidden, History and Saved again through live HTTPS, including local metadata.
+Phone-specific data remains unverified.
 
 ## Viewer verification
 
